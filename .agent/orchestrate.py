@@ -2,7 +2,7 @@
 """Fail-closed, project-configured Coordinator → Developer → Reviewer controller."""
 from __future__ import annotations
 
-import argparse, hashlib, json, os, re, shlex, shutil, stat, subprocess, sys, uuid
+import argparse, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, time, uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -365,7 +365,8 @@ def runtime_evidence(root: Path, current: Path, history: Path, state_path: Path,
     for directory, dirs, files in os.walk(runtime, followlinks=False, onerror=onerror):
         for name in sorted(dirs + files):
             path = Path(directory) / name
-            if path == state_path or path == allowed or (allowed_role == "coordinator_summary" and path in (current / "coordinator_proposal.md", current / "correction_scope.json")) or path == state_path.parent / "orchestrate.lock" or (exclude_session and path == session_path(current)): continue
+            role_publication = allowed_role in ("developer", "reviewer") and path in (current / ("." + allowed_role + "-publication.json"), current / ("." + allowed_role + "-publication.tmp"))
+            if path == state_path or path == allowed or role_publication or (allowed_role == "coordinator_summary" and path in (current / "coordinator_proposal.md", current / "correction_scope.json", current / "coordinator_decision.json", current / ".coordinator-decision.tmp")) or path == state_path.parent / "orchestrate.lock" or (exclude_session and path == session_path(current)): continue
             relative = str(path.relative_to(runtime)); info = path.lstat()
             if stat.S_ISLNK(info.st_mode): evidence[relative] = {"symlink":os.readlink(path)}
             elif stat.S_ISREG(info.st_mode): evidence[relative] = {"sha256":digest(read_regular_evidence(path))}
@@ -491,6 +492,24 @@ def validate_archived_review(root: Path, config: dict, history: Path, iteration:
     if read_regular_evidence(archived / "review_report.md") != report("Reviewer report", review).encode("utf-8"): raise RuntimeError("archived Reviewer report does not match its structured evidence")
 
 
+def validate_coordinator_final(root: Path, config: dict, current: Path, history: Path, state: dict, session: dict, identity: dict | None = None) -> tuple[dict, str]:
+    if os.path.lexists(current / ".coordinator-decision.tmp"): raise RuntimeError("Coordinator final decision publication is incomplete")
+    raw = read_regular_evidence(current / "coordinator_decision.json")
+    final = json.loads(raw)
+    delivery = session.get("trigger_attempts", {}).get("coordinator")
+    if not isinstance(delivery, dict) or delivery.get("status") != "confirmed" or not isinstance(delivery.get("id"), str) or not delivery["id"]: raise RuntimeError("Coordinator final decision lacks confirmed delivery")
+    expected = {"iteration":state["iteration"], "snapshot_sha256":state["task_snapshot_sha256"], "delivery_id":delivery["id"], "summary_sha256":digest(read_regular_evidence(current / "coordinator_summary.md"))}
+    if not isinstance(final, dict) or any(final.get(k) != v for k,v in expected.items()) or final.get("outcome") not in ("complete", "proposal", "human_required"): raise RuntimeError("Coordinator final decision identity is invalid")
+    if final["outcome"] == "complete" and session.get("review_verdict") != "APPROVED": raise RuntimeError("unresolved review findings cannot be marked complete")
+    if identity is not None:
+        if final["outcome"] != "proposal": raise RuntimeError("Coordinator final decision does not authorize a proposal")
+        decision, reason = proposal_decision(verify_active_policy(root, config, current, state), state, session)
+        if decision == "stop": raise RuntimeError("Coordinator proposal is not eligible: " + reason)
+        if final.get("proposal_sha256") != identity["proposal_sha256"] or final.get("scope_sha256") != identity.get("scope_sha256"): raise RuntimeError("Coordinator final decision proposal identity is invalid")
+        if decision == "correction": verify_correction_scope(current, history, state, identity)
+    return final, digest(raw)
+
+
 def proposal_identity(root: Path, config: dict, authority: Path, approval_record: Path, current: Path, history: Path, state_path: Path, *, include_bytes: bool = False) -> tuple[dict, dict] | tuple[dict, dict, bytes]:
     base, session = completed_identity(root, config, authority, approval_record, current, history, state_path)
     if os.path.lexists(current / "proposal_stop.json"): raise RuntimeError("human stopped this proposal decision")
@@ -503,6 +522,9 @@ def proposal_identity(root: Path, config: dict, authority: Path, approval_record
     scope = current / "correction_scope.json"
     if session.get("review_verdict") == "CHANGES_REQUIRED" and os.path.lexists(scope):
         raw = read_regular_evidence(scope); identity.update(scope_sha256=digest(raw), correction_scope=json.loads(raw))
+    if session.get("driver_managed") is True:
+        state = load_saved_state(state_path, config)
+        _, identity["final_decision_sha256"] = validate_coordinator_final(root, config, current, history, state, session, identity)
     return (identity, session, proposal) if include_bytes else (identity, session)
 
 
@@ -707,13 +729,30 @@ def project_review_identity(root: Path, runtime: Path) -> dict:
     return {"head":git("rev-parse", "HEAD").strip(), "status":git("status", "--porcelain"), "diff_sha256":digest(git("diff", "--binary", "HEAD").encode()), "manifest":manifest(root, runtime)}
 
 
-def launch_staged_role(root: Path, config: dict, authority: Path, current: Path, history: Path, state_path: Path, name: str, launcher=launch_iterm_staged_role) -> int:
+def verify_driver_binding(state: dict, binding: tuple | None) -> None:
+    if binding is None: return
+    iteration = state.get("active_iteration") if state.get("status") == "RUNNING" else state.get("iteration")
+    if (iteration, state.get("task_id"), state.get("attempt"), state.get("task_snapshot_sha256")) != binding: raise RuntimeError("attempt identity changed while driving")
+
+
+def readiness_identity(state: dict, session: dict, current: Path, role_name: str) -> tuple[str, dict]:
+    roles = json.loads(read_regular_evidence(tab_state(current)))["roles"]
+    matches = [item for item in roles if item.get("role") == role_name]
+    if len(matches) != 1: raise RuntimeError("readiness destination is ambiguous")
+    destination = {key:matches[0][key] for key in ("window", "tab", "session")}
+    iteration = state.get("active_iteration") if state.get("status") == "RUNNING" else state.get("iteration")
+    identity = {"iteration":iteration, "task_id":state.get("task_id"), "attempt":state.get("attempt"), "snapshot_sha256":state.get("task_snapshot_sha256"), "config_sha256":state.get("config_sha256"), "coordinator_tab":session.get("tab"), "role":role_name, "destination":destination}
+    return digest(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()), destination
+
+
+def launch_staged_role(root: Path, config: dict, authority: Path, current: Path, history: Path, state_path: Path, name: str, launcher=launch_iterm_staged_role, driver_binding: tuple | None = None) -> int:
     try: lock = acquire_lock(state_path.parent)
     except (OSError, RuntimeError) as error: return refusal(str(error))
     try:
         try:
             if name not in ("developer", "reviewer"): raise RuntimeError("only developer or reviewer can be launched")
             state = load_saved_state(state_path, config); session = load_supervised_session(current)
+            verify_driver_binding(state, driver_binding)
             verify_active_policy(root, config, current, state)
             if os.path.lexists(current / "proposal_stop.json"): raise RuntimeError("human stopped this proposal decision")
             if state.get("status") != "RUNNING" or session.get("launch_mode") != "coordinator_only" or state.get("active_iteration") != state["iteration"] + 1: raise RuntimeError("no eligible active staged run")
@@ -755,7 +794,7 @@ def launch_staged_role(root: Path, config: dict, authority: Path, current: Path,
             state["phase"] = name; write_json(state_path, state)
             session.update(phase=name, state="WAITING_FOR_HUMAN"); write_json(session_path(current), session)
             record_runtime_guard(current, history, state_path, state, name)
-            print(json.dumps({"outcome":"success", "phase":name, "configured_roles":list(ROLE_ORDER), "roles_started":[item["role"] for item in roles], "next_action":next_action(name), "window":window, "tab":observation["tab"], "session":observation["session"]}))
+            print(json.dumps({"outcome":"success", "phase":name, "configured_roles":list(ROLE_ORDER), "roles_started":[item["role"] for item in roles], "next_action":"run orchestr8 drive to inspect the destination and obtain its readiness continuation" if session.get("driver_managed") is True else next_action(name), "window":window, "tab":observation["tab"], "session":observation["session"]}))
             return 0
         except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
             return refusal("role preparation or delivery incomplete: " + str(error), recovery="preserve evidence, inspect any partial tab and use a fresh authorized run", delivery="uncertain", partial_effects="preparation or physical tab effects may already exist")
@@ -788,6 +827,7 @@ def ready_developer(root: Path, config: dict, authority: Path, approval_record: 
         if not isinstance(attempts, dict): raise RuntimeError("trigger evidence is invalid")
         delivery = attempts.get("developer")
         if delivery is None:
+            if session.get("driver_managed") is True: raise RuntimeError("managed Developer turn requires confirmed delivery and its matching delivery ID")
             if delivery_id is not None: raise RuntimeError("delivery identity has no recorded trigger")
         elif not isinstance(delivery, dict) or delivery.get("status") != "confirmed" or not delivery_id or delivery.get("id") != delivery_id or delivery.get("iteration") != state["active_iteration"] or delivery.get("config_sha256") != state["config_sha256"] or delivery.get("snapshot_sha256") != state["task_snapshot_sha256"] or delivery.get("destination") != {key:roles[1][key] for key in ("window", "tab", "session")}: raise RuntimeError("delivery is uncertain, stale, or does not match the recorded Developer trigger")
         if os.path.lexists(lock) or load_saved_state(state_path, config) != state or load_supervised_session(current) != session: raise RuntimeError("controller state or lock changed during readiness check")
@@ -796,7 +836,13 @@ def ready_developer(root: Path, config: dict, authority: Path, approval_record: 
         return refusal(str(error), "stale_or_mismatched_task_state", recovery="do not begin work or write a report; inspect the lock, attempt and preserved evidence")
 
 
-def trigger_staged_role(root: Path, config: dict, authority: Path, approval_record: Path, current: Path, history: Path, state_path: Path, name: str, ready: bool, sender=deliver_iterm_trigger) -> int:
+def managed_owned_artifacts(current: Path, session: dict, name: str) -> list[Path]:
+    if name == "coordinator": return [current / item for item in ("coordinator_summary.md", "coordinator_proposal.md", "correction_scope.json", "coordinator_decision.json", ".coordinator-decision.tmp")]
+    output = session.get("report_slots", {}).get(name, "." + name + ".json")
+    return [current / output, current / ("." + name + "-publication.json"), current / ("." + name + "-publication.tmp")]
+
+
+def trigger_staged_role(root: Path, config: dict, authority: Path, approval_record: Path, current: Path, history: Path, state_path: Path, name: str, ready: bool, sender=deliver_iterm_trigger, driver_binding: tuple | None = None, readiness_id: str | None = None) -> int:
     if not ready: return refusal("human readiness confirmation --ready is required", recovery="inspect the intended Codex input prompt before confirming readiness")
     if name not in ROLE_ORDER: return refusal("trigger requires coordinator, developer, or reviewer")
     try: lock = acquire_lock(state_path.parent)
@@ -804,6 +850,7 @@ def trigger_staged_role(root: Path, config: dict, authority: Path, approval_reco
     try:
         try:
             state = load_saved_state(state_path, config); session = load_supervised_session(current)
+            verify_driver_binding(state, driver_binding)
             verify_active_policy(root, config, current, state)
             if os.path.lexists(current / "proposal_stop.json"): raise RuntimeError("human stopped this proposal decision")
             if session.get("launch_mode") != "coordinator_only": raise RuntimeError("not an eligible staged run")
@@ -824,12 +871,14 @@ def trigger_staged_role(root: Path, config: dict, authority: Path, approval_reco
             if not isinstance(attempts, dict): raise RuntimeError("trigger attempt metadata is invalid")
             if name in attempts: raise RuntimeError("a trigger was already attempted; inspect delivery and do not resend")
             output = current / ("coordinator_summary.md" if final else session.get("report_slots", {}).get(name, f".{name}.json"))
-            if os.path.lexists(output): raise RuntimeError("role output already exists; refusing a duplicate trigger")
+            if session.get("driver_managed") is True and any(os.path.lexists(path) for path in managed_owned_artifacts(current, session, name)): raise RuntimeError("unexpected role output without a confirmed delivery; inspect and preserve evidence")
+            if os.path.lexists(output) or (not final and (os.path.lexists(current / ("." + name + "-publication.json")) or os.path.lexists(current / ("." + name + "-publication.tmp")))) or (final and (os.path.lexists(current / "coordinator_decision.json") or os.path.lexists(current / ".coordinator-decision.tmp"))): raise RuntimeError("role output already exists; refusing a duplicate trigger")
             tabs = json.loads(read_regular_evidence(tab_state(current))); roles = tabs.get("roles") if isinstance(tabs, dict) else None
             expected = list(ROLE_ORDER) if final or name == "reviewer" or session.get("rollover_project") else ["coordinator", "developer"]
             if not isinstance(roles, list) or not all(isinstance(item, dict) for item in roles) or [item.get("role") for item in roles] != expected: raise RuntimeError("recorded role tabs are inconsistent")
             dest = next(item for item in roles if item["role"] == name)
             if not all(isinstance(dest.get(key), str) and dest[key] for key in ("window", "tab", "session")) or not isinstance(session.get("tab"), dict) or any(roles[0].get(key) != session["tab"].get(key) for key in ("window", "tab", "session")) or any(item.get("window") != roles[0]["window"] for item in roles): raise RuntimeError("recorded destination is inconsistent")
+            if driver_binding is not None and (not readiness_id or readiness_identity(state, session, current, name)[0] != readiness_id): raise RuntimeError("readiness confirmation is stale or does not match destination")
             baseline = read_regular_evidence(current / "baseline.json")
             if digest(baseline) != session.get("baseline_sha256"): raise RuntimeError("baseline evidence changed")
             if name == "developer":
@@ -845,6 +894,7 @@ def trigger_staged_role(root: Path, config: dict, authority: Path, approval_reco
                 if not isinstance(identity, dict) or identity.get("baseline_sha256") != digest(baseline) or identity.get("artifact_sha256") != digest(read_regular_evidence(current / session.get("report_slots", {}).get("developer", ".developer.json"))) or identity.get("report_sha256") != digest(read_regular_evidence(current / "dev_report.md")) or identity.get("project") != project_review_identity(root, runtime_root(current, history, state_path)) or identity.get("excluded_sha256") != excluded_project_fingerprint(root, runtime_root(current, history, state_path)): raise RuntimeError("accepted Developer evidence or review identity changed")
             delivery_id = str(uuid.uuid4())
             fields = {"iteration":iteration, "snapshot_sha256":state["task_snapshot_sha256"], "task_authority":str(authority), "snapshot":str(current / "authoritative_task.md"), "workflow_policy":str(current / "workflow_policy.json"), "coordinator_report":str(current / ".coordinator.json"), "report":str(output)}
+            fields.update(role=name, delivery_id=delivery_id, destination={key:dest[key] for key in ("window", "tab", "session")}, publication=str(current / ("coordinator_decision.json" if final else "." + name + "-publication.json")))
             if name == "developer" and session.get("rollover_project"):
                 fields.update(rollover_attempt_id=session.get("attempt_id"), delivery_id=delivery_id)
             policy = verify_active_policy(root, config, current, state); fields["policy_guidance"] = decision_guidance(policy)
@@ -933,14 +983,151 @@ def not_ready_result(current: Path, name: str) -> dict:
     return {"outcome":"refusal", "state":"HUMAN_REQUIRED", "category":"failed_or_incomplete_validation", "reason":f"{name} output is not ready", "expected_evidence":str(current / f".{name}.json"), "recovery":f"wait for the active {name} role to write its final structured artifact, then rerun accept {name}; no controller state was changed"}
 
 
-def supervised_accept(root: Path, config: dict, authority: Path, approval_record: Path, current: Path, history: Path, state_path: Path, name: str) -> int:
-    try: lock = acquire_lock(state_path.parent)
-    except (OSError, RuntimeError) as error: return refusal(str(error), recovery="wait for the lock owner; remove a lock only after verifying it is stale")
-    try: return _supervised_accept_locked(root, config, authority, approval_record, current, history, state_path, name)
+def mark_driver_managed(root: Path, config: dict, current: Path, history: Path, state_path: Path, binding: tuple, ready: str | None, readiness_id: str | None) -> None:
+    lock = acquire_lock(state_path.parent)
+    try:
+        state = load_saved_state(state_path, config); session = load_supervised_session(current)
+        verify_driver_binding(state, binding)
+        if session.get("launch_mode") != "coordinator_only": raise RuntimeError("driver requires a staged run")
+        if os.path.lexists(current / "proposal_stop.json") or os.path.lexists(current / "proposal_approval.json"): raise RuntimeError("human decision already recorded; preserve the existing decision")
+        phase, stage = session.get("phase"), session.get("state")
+        eligible = (state.get("status") == "RUNNING" and ((phase == "coordinator_initial" and stage == "COORDINATOR_ACCEPTED_STAGED_LAUNCH_PENDING") or (phase == "developer" and stage == "DEVELOPER_ACCEPTED_STAGED_LAUNCH_PENDING") or (phase in ("developer", "reviewer") and stage == "WAITING_FOR_HUMAN"))) or (state.get("status") == "READY" and phase == "coordinator_review" and stage == "COMPLETED_COORDINATOR_REVIEW")
+        if not eligible: raise RuntimeError("driver cannot bind this attempt in its current phase")
+        verify_active_policy(root, config, current, state)
+        verify_protected_authorities(project_path(root, config["task_authority"]), project_path(root, config["approval_record"]), state)
+        validate_snapshot(root, project_path(root, config["task_authority"]), current, config, state)
+        attempts = session.get("trigger_attempts", {})
+        if not isinstance(attempts, dict): raise RuntimeError("invalid trigger attempt metadata")
+        active_role = "coordinator" if phase == "coordinator_review" else phase if stage == "WAITING_FOR_HUMAN" and phase in ("developer", "reviewer") else None
+        active_delivery = attempts.get(active_role) if active_role else None
+        if active_delivery is not None and (not isinstance(active_delivery, dict) or active_delivery.get("status") != "confirmed"): raise RuntimeError("role delivery is prepared or uncertain; inspect before enrollment")
+        if session.get("driver_managed") is not True and active_role is not None:
+            output = current / ("coordinator_summary.md" if active_role == "coordinator" else session.get("report_slots", {}).get(active_role, "." + active_role + ".json"))
+            if active_delivery is not None or os.path.lexists(output): raise RuntimeError("manual role turn is already in progress; preserve its existing workflow")
+        if ready is not None:
+            expected_role = "coordinator" if phase == "coordinator_review" else phase if stage == "WAITING_FOR_HUMAN" else None
+            if ready != expected_role or ready in attempts or not readiness_id or readiness_identity(state, session, current, ready)[0] != readiness_id: raise RuntimeError("readiness confirmation is stale or does not match the unsent destination")
+        if "driver_managed" in session and session["driver_managed"] is not True: raise RuntimeError("invalid driver participation evidence")
+        if state.get("status") == "RUNNING":
+            verify_runtime_guard(current, history, state_path, state)
+            if session.get("driver_managed") is True: return
+            guard = state["evidence_guard"]; allowed = guard["allowed_role"]
+            expected_files = dict(guard["files"]); state_bytes = read_regular_evidence(state_path)
+            session["driver_managed"] = True; write_json(session_path(current), session)
+            key = str(session_path(current).relative_to(runtime_root(current, history, state_path)))
+            expected_files[key] = {"sha256":digest((json.dumps(session, indent=2, sort_keys=True) + "\n").encode())}
+            if runtime_evidence(root, current, history, state_path, allowed) != expected_files or read_regular_evidence(state_path) != state_bytes: raise RuntimeError("protected evidence changed during driver enrollment")
+            state["evidence_guard"] = {"state":{key:value for key,value in state.items() if key != "evidence_guard"}, "allowed_role":allowed, "files":expected_files}
+            write_json(state_path, state)
+        elif state.get("status") == "READY" and session.get("state") == "COMPLETED_COORDINATOR_REVIEW":
+            verify_completion_guard(root, current, history, state_path, session)
+            if session.get("driver_managed") is True: return
+            guard = session["completion_guard"]; session["driver_managed"] = True
+            record_completion_guard(root, current, history, state_path, session, guard["project"], guard["excluded_sha256"], expected_files=guard["files"], expected_state_sha256=guard["state_sha256"])
+        else: raise RuntimeError("driver cannot bind this attempt")
     finally: release_lock(lock)
 
 
-def _supervised_accept_locked(root: Path, config: dict, authority: Path, approval_record: Path, current: Path, history: Path, state_path: Path, name: str) -> int:
+def drive_attempt(root: Path, config: dict, authority: Path, approval_record: Path, current: Path, history: Path, state_path: Path, ready: str | None, timeout: float, readiness_id: str | None = None) -> int:
+    if not math.isfinite(timeout) or timeout < 0 or timeout > 86400: return refusal("timeout must be between 0 and 86400 seconds")
+    try:
+        directory_fd = os.open(state_path.parent, os.O_RDONLY)
+        try: fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, BlockingIOError):
+            os.close(directory_fd); return refusal("another attempt driver is active")
+    except OSError as error: return refusal("cannot acquire attempt driver lock: " + str(error))
+    try:
+        if os.path.lexists(state_path.parent / "orchestrate.lock"): return refusal("controller lock exists; inspect recovery evidence before continuing")
+        state = load_saved_state(state_path, config); session = load_supervised_session(current)
+        if session.get("launch_mode") != "coordinator_only": return refusal("driver requires a staged run")
+        iteration = state.get("active_iteration") if state.get("status") == "RUNNING" else state.get("iteration")
+        if type(iteration) is not int or iteration < 1: return refusal("driver requires an authorized attempt")
+        binding = (iteration, state.get("task_id"), state.get("attempt"), state.get("task_snapshot_sha256"))
+        if any(value is None for value in binding): return refusal("attempt identity is incomplete")
+        if ready is not None:
+            if not readiness_id: return refusal("readiness requires the identity printed for the inspected destination")
+            expected_role = "coordinator" if session.get("phase") == "coordinator_review" and session.get("state") == "COMPLETED_COORDINATOR_REVIEW" else session.get("phase") if session.get("state") == "WAITING_FOR_HUMAN" else None
+            attempts = session.get("trigger_attempts", {})
+            if ready != expected_role or not isinstance(attempts, dict) or ready in attempts: return refusal("readiness must confirm the currently waiting unsent role")
+        mark_driver_managed(root, config, current, history, state_path, binding, ready, readiness_id)
+        deadline = time.monotonic() + timeout
+        while True:
+            if os.path.lexists(state_path.parent / "orchestrate.lock"): return refusal("controller lock exists; inspect recovery evidence before continuing")
+            state = load_saved_state(state_path, config); session = load_supervised_session(current)
+            current_iteration = state.get("active_iteration") if state.get("status") == "RUNNING" else state.get("iteration")
+            if (current_iteration, state.get("task_id"), state.get("attempt"), state.get("task_snapshot_sha256")) != binding: return refusal("attempt identity changed while driving; inspect before continuing")
+            phase, stage = session.get("phase"), session.get("state")
+            if state.get("status") not in ("RUNNING", "READY"): return refusal("attempt requires human direction", recovery="inspect status and preserved stop evidence")
+            if phase == "coordinator_initial" and stage == "COORDINATOR_ACCEPTED_STAGED_LAUNCH_PENDING":
+                result = launch_staged_role(root, config, authority, current, history, state_path, "developer", launcher=launch_iterm_staged_role, driver_binding=binding)
+                if result: return result
+                continue
+            if phase == "developer" and stage == "DEVELOPER_ACCEPTED_STAGED_LAUNCH_PENDING":
+                result = launch_staged_role(root, config, authority, current, history, state_path, "reviewer", launcher=launch_iterm_staged_role, driver_binding=binding)
+                if result: return result
+                continue
+            if phase in ("developer", "reviewer") and stage == "WAITING_FOR_HUMAN": role_name = phase
+            elif phase == "coordinator_review" and stage == "COMPLETED_COORDINATOR_REVIEW": role_name = "coordinator"
+            else: return refusal("driver found an ineligible or uncertain session", recovery="inspect status and preserved delivery evidence")
+            attempts = session.get("trigger_attempts", {})
+            if not isinstance(attempts, dict): return refusal("invalid trigger evidence")
+            delivery = attempts.get(role_name)
+            if delivery is None:
+                owned = managed_owned_artifacts(current, session, role_name)
+                if any(os.path.lexists(path) for path in owned): return refusal("unexpected role output without a confirmed delivery; inspect and preserve evidence", recovery="inspect the recorded attempt and preserve evidence")
+                if ready != role_name:
+                    token, destination = readiness_identity(state, session, current, role_name)
+                    print(json.dumps({"outcome":"pause", "state":"READINESS_REQUIRED", "role":role_name, "iteration":iteration, "destination":destination, "readiness_id":token, "next_action":f"inspect the displayed {role_name} destination, then run: orchestr8 drive --ready {role_name} --readiness-id {token}"})); return 2
+                ready = None
+                result = trigger_staged_role(root, config, authority, approval_record, current, history, state_path, role_name, True, sender=deliver_iterm_trigger, driver_binding=binding, readiness_id=readiness_id)
+                if result: return result
+                continue
+            if not isinstance(delivery, dict) or delivery.get("status") != "confirmed": return refusal("role delivery is prepared or uncertain", recovery="inspect the recorded tab and delivery; do not resend")
+            if role_name == "coordinator":
+                base, checked_session = completed_identity(root, config, authority, approval_record, current, history, state_path)
+                validate_archived_review(root, config, history, iteration, checked_session)
+                decision, reason = proposal_decision(verify_active_policy(root, config, current, state), state, checked_session)
+                summary = current / "coordinator_summary.md"
+                final_path = current / "coordinator_decision.json"
+                final = validate_coordinator_final(root, config, current, history, state, checked_session)[0] if os.path.lexists(final_path) and not os.path.lexists(current / ".coordinator-decision.tmp") else None
+                if final and final["outcome"] in ("complete", "human_required"):
+                    if final["outcome"] == "complete" and checked_session.get("review_verdict") != "APPROVED": raise RuntimeError("unresolved review findings cannot be marked complete")
+                    if not read_regular_evidence(summary).strip(): return refusal("Coordinator summary is empty")
+                    if final["outcome"] == "human_required":
+                        print(json.dumps({"outcome":"pause", "state":"HUMAN_REQUIRED", "decision":"human_required", "reason":"Coordinator requested human direction", "iteration":iteration, "next_action":"inspect the Coordinator summary and decide whether to stop or resolve the issue"})); return 2
+                    print(json.dumps({"outcome":"success", "state":"COMPLETED", "decision":"complete", "iteration":iteration, "next_action":"inspect the Coordinator summary"})); return 0
+                if final and final["outcome"] == "proposal":
+                    identity, _ = proposal_identity(root, config, authority, approval_record, current, history, state_path)
+                    print(json.dumps({"outcome":"success", "state":"HUMAN_DECISION", "decision":decision, "iteration":iteration, "run_id":identity["run_id"], "proposal_sha256":identity["proposal_sha256"], "next_action":"inspect with orchestr8 proposal; explicitly approve or stop"})); return 0
+                waiting = "Coordinator summary" if not os.path.lexists(summary) else "Coordinator proposal and correction scope" if decision == "correction" else "Coordinator proposal"
+            else:
+                output = current / session.get("report_slots", {}).get(role_name, f".{role_name}.json")
+                if os.path.lexists(current / ("." + role_name + "-publication.json")) and not os.path.lexists(current / ("." + role_name + "-publication.tmp")):
+                    result = supervised_accept(root, config, authority, approval_record, current, history, state_path, role_name, driver_binding=binding)
+                    if result: return result
+                    continue
+                waiting = role_name + " report"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(json.dumps({"outcome":"pause", "state":"TIMEOUT", "role":role_name, "iteration":iteration, "reason":"waiting for " + waiting, "next_action":"inspect the role and run orchestr8 drive again; confirmed deliveries are not resent"})); return 2
+            time.sleep(min(1.0, remaining))
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError, RuntimeError) as error:
+        return refusal(str(error), "stale_or_mismatched_task_state", recovery="inspect the attempt and preserved evidence; do not resend uncertain delivery")
+    finally:
+        fcntl.flock(directory_fd, fcntl.LOCK_UN); os.close(directory_fd)
+
+
+def supervised_accept(root: Path, config: dict, authority: Path, approval_record: Path, current: Path, history: Path, state_path: Path, name: str, driver_binding: tuple | None = None) -> int:
+    try: lock = acquire_lock(state_path.parent)
+    except (OSError, RuntimeError) as error: return refusal(str(error), recovery="wait for the lock owner; remove a lock only after verifying it is stale")
+    try:
+        try: verify_driver_binding(load_saved_state(state_path, config), driver_binding)
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError) as error: return refusal(str(error), "stale_or_mismatched_task_state")
+        return _supervised_accept_locked(root, config, authority, approval_record, current, history, state_path, name, require_publication=driver_binding is not None)
+    finally: release_lock(lock)
+
+
+def _supervised_accept_locked(root: Path, config: dict, authority: Path, approval_record: Path, current: Path, history: Path, state_path: Path, name: str, require_publication: bool = False) -> int:
     try: state = load_saved_state(state_path, config)
     except RuntimeError as error: return refusal(str(error), "stale_or_mismatched_task_state")
     if state.get("status") == "HUMAN_REQUIRED":
@@ -1015,6 +1202,14 @@ def _supervised_accept_locked(root: Path, config: dict, authority: Path, approva
                 if {"head":head, "manifest":base} != baseline or excluded_project_fingerprint(root, runtime_root(current, history, state_path)) != state.get("protected_excluded_sha256"): raise RuntimeError("Coordinator changed the project baseline")
         except (OSError, UnicodeError, ValueError, TypeError, RuntimeError) as error:
             return refusal(str(error), "unsafe_or_unexpected_diff")
+    require_publication = require_publication or (session.get("driver_managed") is True and name in ("developer", "reviewer"))
+    if require_publication:
+        publication_path = current / ("." + name + "-publication.json")
+        staging_path = current / ("." + name + "-publication.tmp")
+        if not os.path.lexists(publication_path) or os.path.lexists(staging_path):
+            return refusal("final report publication is not ready", recovery=f"wait for the {name} to publish its final report; no evidence or state was changed")
+        delivery = session.get("trigger_attempts", {}).get(name)
+        if not isinstance(delivery, dict) or delivery.get("status") != "confirmed": return refusal("final publication requires a confirmed role delivery")
     output = current / session.get("report_slots", {}).get(name, f".{name}.json")
     try: output_stat = output.lstat()
     except FileNotFoundError:
@@ -1027,6 +1222,12 @@ def _supervised_accept_locked(root: Path, config: dict, authority: Path, approva
     try:
         if not output.is_file(): raise RuntimeError("structured role report is unreadable or not a regular file")
         output_bytes = read_regular_evidence(output)
+        if require_publication:
+            if os.path.lexists(current / ("." + name + "-publication.tmp")): raise RuntimeError("report publication is incomplete")
+            publication = json.loads(read_regular_evidence(current / ("." + name + "-publication.json")))
+            delivery = session.get("trigger_attempts", {}).get(name, {})
+            expected = {"role":name, "iteration":state["active_iteration"], "snapshot_sha256":state["task_snapshot_sha256"], "delivery_id":delivery.get("id"), "report_sha256":digest(output_bytes)}
+            if publication != expected: raise RuntimeError("final report publication identity is invalid")
         payload = json.loads(output_bytes)
         result = validate_output(root, config, name, payload)
         if name == "coordinator":
@@ -1078,7 +1279,7 @@ def _supervised_accept_locked(root: Path, config: dict, authority: Path, approva
                         session["state"] = "DEVELOPER_ACCEPTED_STAGED_LAUNCH_PENDING"; write_json(session_path(current), session); record_runtime_guard(current, history, state_path, state, None)
                 except (OSError, ValueError, KeyError, RuntimeError) as error: return refusal("Developer acceptance incomplete: " + str(error), partial_effects="report or review identity may be partially written")
                 labels = {"developer":update_role_label(next(entry for entry in roles if entry["role"] == "developer"), "developer", "accepted · waiting for Reviewer"), "coordinator":update_role_label(next(entry for entry in roles if entry["role"] == "coordinator"), "coordinator", "accepted · waiting for Reviewer")}
-                print(json.dumps({"outcome":"success", "phase":session["phase"], "roles_started":[item["role"] for item in roles], "next_action":"trigger reviewer --ready" if session.get("rollover_project") else "launch reviewer", "labels":labels})); return 0
+                print(json.dumps({"outcome":"success", "phase":session["phase"], "roles_started":[item["role"] for item in roles], "next_action":"run orchestr8 drive" if session.get("driver_managed") is True else "trigger reviewer --ready" if session.get("rollover_project") else "launch reviewer", "labels":labels})); return 0
             (current / "dev_report.md").write_text(report("Developer report", result), encoding="utf-8"); write_json(current / "after_developer.json", manifest(root, runtime_root(current, history, state_path))); state["phase"] = "reviewer"; session["phase"] = "reviewer"; write_json(state_path, state)
         else:
             validate_snapshot(root, authority, current, config, state)
@@ -1104,7 +1305,7 @@ def _supervised_accept_locked(root: Path, config: dict, authority: Path, approva
                     record_completion_guard(root, current, history, state_path, session, identity["project"], identity["excluded_sha256"])
                 except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error: return refusal("completion persistence or review verification incomplete: " + str(error), partial_effects="review or archive evidence may be partially written")
                 labels = {"reviewer":update_role_label(next(entry for entry in roles if entry["role"] == "reviewer"), "reviewer", "accepted · waiting for Coordinator"), "coordinator":update_role_label(next(entry for entry in roles if entry["role"] == "coordinator"), "coordinator", "waiting for coordinate latest")}
-                print(json.dumps({"outcome":"success", "phase":"coordinator_review", "review_verdict":result["verdict"], "roles_started":list(ROLE_ORDER), "next_action":"coordinator: coordinate latest", "history":str(history / f"{state['iteration']:03d}"), "labels":labels})); return 0
+                print(json.dumps({"outcome":"success", "phase":"coordinator_review", "review_verdict":result["verdict"], "roles_started":list(ROLE_ORDER), "next_action":"run orchestr8 drive to inspect the destination and obtain its readiness continuation" if session.get("driver_managed") is True else "coordinator: coordinate latest", "history":str(history / f"{state['iteration']:03d}"), "labels":labels})); return 0
             (current / "review_report.md").write_text(report("Reviewer report", result), encoding="utf-8"); session["phase"] = "coordinator_review"; session["task_snapshot_sha256"] = state["task_snapshot_sha256"]; write_json(session_path(current), session)
             state["last_authority_sha256"] = state["task_snapshot_sha256"]; finish(current, history, state_path, state["active_iteration"], state, "READY")
             print_session(root, config, current, session["phase"], f"accepted {name}"); return 0
@@ -1146,6 +1347,16 @@ def trigger_view(session: dict, role_name: str, output: Path) -> tuple[str, str]
     if attempt is not None and (not isinstance(attempt, dict) or attempt.get("status") not in ("prepared", "confirmed", "uncertain")): raise RuntimeError("invalid trigger attempt metadata")
     if attempt is not None and attempt["status"] in ("prepared", "uncertain"):
         return ("delivery_uncertain", "inspect the recorded attempt, tab and any output; do not resend or repeat the phrase blindly")
+    if session.get("driver_managed") is True:
+        owned = managed_owned_artifacts(output.parent, session, role_name)
+        if attempt is None:
+            if any(os.path.lexists(path) for path in owned): return ("delivery_conflict", "unexpected role output without a confirmed delivery; inspect and preserve evidence")
+            return ("awaiting_trigger", "run orchestr8 drive to inspect the destination and obtain its readiness continuation")
+        if role_name == "coordinator":
+            if not os.path.lexists(output.parent / "coordinator_decision.json") or os.path.lexists(output.parent / ".coordinator-decision.tmp"): return ("awaiting_publication", "wait for the Coordinator to publish its final decision")
+            return ("output_present", "run orchestr8 drive to validate the Coordinator's final decision")
+    if role_name in ("developer", "reviewer") and session.get("driver_managed") is True and (not os.path.lexists(output.parent / ("." + role_name + "-publication.json")) or os.path.lexists(output.parent / ("." + role_name + "-publication.tmp"))):
+        if attempt is not None: return ("awaiting_publication", "wait for the role to publish its final report before accepting")
     if os.path.lexists(output):
         return ("output_present", "inspect coordinator summary; no new cycle is authorized" if role_name == "coordinator" else "accept " + role_name)
     if attempt is None: return ("awaiting_trigger", "trigger " + role_name + " --ready after checking the tab; manual phrase remains supported")
@@ -1191,7 +1402,7 @@ def supervised_view(root: Path, config: dict, current: Path, history: Path, stat
         phase = session["phase"]; stage = session.get("state")
         if phase == "coordinator_review" and stage == "COMPLETED_COORDINATOR_REVIEW" and state.get("status") == "READY": action = "coordinator: coordinate latest"
         elif state.get("status") == "RUNNING" and state.get("phase") == phase and stage == "WAITING_FOR_HUMAN": action = next_action(phase)
-        elif state.get("status") == "RUNNING" and state.get("phase") == "developer" and stage == "DEVELOPER_ACCEPTED_STAGED_LAUNCH_PENDING": action = "launch reviewer"
+        elif state.get("status") == "RUNNING" and state.get("phase") == "developer" and stage == "DEVELOPER_ACCEPTED_STAGED_LAUNCH_PENDING": action = "run orchestr8 drive" if session.get("driver_managed") is True else "launch reviewer"
         else: return refusal("role delivery or completion is uncertain; inspect evidence", "stale_or_mismatched_task_state")
         try:
             tabs = json.loads(tab_state(current).read_text(encoding="utf-8")); roles = tabs["roles"]
@@ -1217,7 +1428,7 @@ def supervised_view(root: Path, config: dict, current: Path, history: Path, stat
         attempt = session.get("trigger_attempts", {}).get("coordinator" if phase == "coordinator_review" else phase) if isinstance(session.get("trigger_attempts", {}), dict) else None
         transport = "not_attempted" if attempt is None else "confirmed" if attempt.get("status") == "confirmed" else "uncertain"
         pending = "none"
-        if phase == "coordinator_review" and os.path.lexists(current / "coordinator_proposal.md") and os.path.lexists(current / "coordinator_summary.md"):
+        if phase == "coordinator_review" and trigger_status not in ("delivery_conflict", "awaiting_publication") and os.path.lexists(current / "coordinator_proposal.md") and os.path.lexists(current / "coordinator_summary.md"):
             try:
                 proposal, _ = proposal_identity(root, config, project_path(root, config["task_authority"]), project_path(root, config["approval_record"]), current, history, state_path)
                 decision, reason = proposal_decision(verify_active_policy(root, config, current, state), state, session)
@@ -1442,8 +1653,9 @@ def archive(current: Path, history: Path, iteration: int, state: dict) -> None:
     history.mkdir(parents=True, exist_ok=True)
     try: target.mkdir()
     except FileExistsError as error: raise RuntimeError(f"iteration {iteration} is already archived; refusing to overwrite history") from error
-    for name in ("authoritative_task.md", "task_snapshot.json", "workflow_policy.json", "effective_policy.json", "approval_evidence.json", "dev_report.md", "review_report.md", "baseline.json", "after_developer.json", "review_identity.json", "human_stop.json", "supervised_session.json", "tabs.json", ".coordinator.json", ".developer.json", ".reviewer.json"):
+    for name in ("authoritative_task.md", "task_snapshot.json", "workflow_policy.json", "effective_policy.json", "approval_evidence.json", "dev_report.md", "review_report.md", "baseline.json", "after_developer.json", "review_identity.json", "human_stop.json", "supervised_session.json", "tabs.json", ".coordinator.json", ".developer.json", ".reviewer.json", ".developer-publication.json", ".reviewer-publication.json"):
         source = current / name
+        if name in (".developer-publication.json", ".reviewer-publication.json") and source.is_symlink(): raise RuntimeError("publication evidence is a symbolic link")
         if name in (".coordinator.json", ".developer.json", ".reviewer.json"):
             if not source.is_symlink() and source.is_file(): shutil.copy2(source, target / name, follow_symlinks=False)
         elif source.is_file(): shutil.copy2(source, target / name)
@@ -1522,6 +1734,10 @@ def _main() -> int:
         subcommands.add_parser(command, help=f"show supervised workflow {command}")
     trigger = subcommands.add_parser("trigger", help="send a role phrase to its recorded interactive session")
     trigger.add_argument("role"); trigger.add_argument("--ready", action="store_true", help="confirm that the intended tab is waiting at its Codex input prompt")
+    drive = subcommands.add_parser("drive", help="drive one authorized attempt, pausing for each role's explicit readiness")
+    drive.add_argument("--ready", choices=ROLE_ORDER, help="confirm this role's recorded tab is waiting at its input prompt")
+    drive.add_argument("--readiness-id", help="identity printed with the inspected attempt and destination")
+    drive.add_argument("--timeout", type=float, default=900, help="maximum wait in seconds per invocation (default: 900)")
     ready_developer_parser = subcommands.add_parser("ready-developer", help="read-only readiness check for a specific rollover Developer attempt")
     ready_developer_parser.add_argument("--attempt-id", required=True)
     ready_developer_parser.add_argument("--delivery-id", help="recorded trigger ID for a controller-sent turn")
@@ -1552,9 +1768,10 @@ def _main() -> int:
         config, root = load_config(Path.cwd().resolve() / ".agent/controller_config.json")
         authority, approval_record, current, history, state_path = locations(root, config)
         return start_supervised(root, config, authority, approval_record, current, history, state_path, task_limit=args.task_limit, attempt_limit=args.attempt_limit)
-    if args.command in ("preview", "status", "cycle", "resume", "accept", "launch", "trigger", "proposal", "approve-next", "rollover-correction", "rollover-next-task", "stop-proposal", "ready-developer"):
+    if args.command in ("preview", "status", "cycle", "resume", "accept", "launch", "trigger", "drive", "proposal", "approve-next", "rollover-correction", "rollover-next-task", "stop-proposal", "ready-developer"):
         config, root = load_config(Path.cwd().resolve() / ".agent/controller_config.json")
         authority, approval_record, current, history, state_path = locations(root, config)
+        if args.command == "drive": return drive_attempt(root, config, authority, approval_record, current, history, state_path, args.ready, args.timeout, args.readiness_id)
         if args.command == "ready-developer": return ready_developer(root, config, authority, approval_record, current, history, state_path, args.attempt_id, args.delivery_id)
         if args.command == "proposal": return pending_proposal(root, config, authority, approval_record, current, history, state_path)
         if args.command == "approve-next": return approve_proposal(root, config, authority, approval_record, current, history, state_path, args.run_id, args.iteration, args.proposal_sha256, args.scope_sha256, args.confirm_correction_scope)
@@ -1673,7 +1890,7 @@ def _main() -> int:
 def main() -> int:
     try: return _main()
     except (RuntimeError, OSError, UnicodeError, json.JSONDecodeError, TypeError, KeyError) as error:
-        if len(sys.argv) > 1 and sys.argv[1] in ("start", "accept", "launch", "trigger", "status", "preview", "cycle", "resume", "proposal", "approve-next", "rollover-correction", "rollover-next-task", "stop-proposal", "ready-developer"):
+        if len(sys.argv) > 1 and sys.argv[1] in ("start", "accept", "launch", "trigger", "drive", "status", "preview", "cycle", "resume", "proposal", "approve-next", "rollover-correction", "rollover-next-task", "stop-proposal", "ready-developer"):
             return refusal(str(error), "stale_or_mismatched_task_state")
         raise
 

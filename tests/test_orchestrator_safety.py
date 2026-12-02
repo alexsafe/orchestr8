@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -578,6 +579,652 @@ class OrchestratorSafetyTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.supervised_accept(root, config, authority, approval, current, history, state_path, "coordinator"), 0)
         return config, root, authority, approval, current, history, state_path
 
+    def prepare_unsent_managed_coordinator(self):
+        args, _ = self.prepare_approved_correction(approve=False)
+        root, config, authority, approval, current, history, state_path = args
+        for name in ("coordinator_summary.md", "coordinator_proposal.md", "correction_scope.json"): (current / name).unlink()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0"]): self.assertEqual(ORCHESTRATOR.main(), 2)
+        return args, json.loads(out.getvalue().splitlines()[-1])
+
+    def check_unsent_coordinator_draft_conflict(self, name):
+        args, _ = self.prepare_unsent_managed_coordinator()
+        root, config, authority, approval, current, history, state_path = args
+        (current / name).write_text("unexpected draft\n")
+        before = {p:p.read_bytes() for base in (current, history) for p in base.rglob("*") if p.is_file()}, state_path.read_bytes(), authority.read_bytes()
+        sends = []; original = ORCHESTRATOR.trigger_staged_role
+        def trigger(*a, **kw): return original(*a, **kw, sender=lambda spec: sends.append(spec))
+        def cli(*opts):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", ["orchestrate.py", *opts]): rc = ORCHESTRATOR.main()
+            return rc, json.loads(out.getvalue().splitlines()[-1])
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "trigger_staged_role", side_effect=trigger):
+            status = cli("status")[1]; self.assertEqual(status["trigger_status"], "delivery_conflict")
+            self.assertEqual(cli("drive", "--timeout", "0")[0], 2)
+            self.assertEqual(cli("trigger", "coordinator", "--ready")[0], 2)
+        self.assertEqual(sends, []); self.assertNotIn("coordinator", ORCHESTRATOR.load_supervised_session(current).get("trigger_attempts", {}))
+        self.assertEqual(before, ({p:p.read_bytes() for base in (current, history) for p in base.rglob("*") if p.is_file()}, state_path.read_bytes(), authority.read_bytes()))
+
+    def test_unsent_coordinator_proposal_conflict_refuses_trigger_cli(self): self.check_unsent_coordinator_draft_conflict("coordinator_proposal.md")
+    def test_unsent_coordinator_scope_conflict_refuses_trigger_cli(self): self.check_unsent_coordinator_draft_conflict("correction_scope.json")
+
+    def test_unmanaged_coordinator_trigger_keeps_manual_compatibility(self):
+        args, _ = self.prepare_approved_correction(approve=False)
+        root, config, authority, approval, current, history, state_path = args
+        (current / "coordinator_summary.md").unlink(); (current / "correction_scope.json").unlink()
+        before = (current / "coordinator_proposal.md").read_bytes(); sent = []
+        def sender(spec):
+            sent.append(spec)
+            return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.trigger_staged_role(*args, "coordinator", True, sender), 0)
+        self.assertEqual(len(sent), 1); self.assertEqual((current / "coordinator_proposal.md").read_bytes(), before)
+
+    def test_confirmed_coordinator_drafts_wait_until_valid_final_publication(self):
+        args, pause = self.prepare_unsent_managed_coordinator()
+        root, config, authority, approval, current, history, state_path = args
+        sent = []
+        def sender(spec):
+            sent.append(spec); (current / "coordinator_summary.md").write_text("Summary\n"); self.write_correction_scope(args, "Fix defect")
+            return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        def cli(*opts):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", ["orchestrate.py", *opts]): rc = ORCHESTRATOR.main()
+            return rc, json.loads(out.getvalue().splitlines()[-1])
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", sender):
+            self.assertEqual(cli("drive", "--timeout", "0", "--ready", "coordinator", "--readiness-id", pause["readiness_id"])[0], 2)
+            rc, status = cli("status"); self.assertEqual(rc, 0); self.assertEqual(status["trigger_status"], "awaiting_publication"); self.assertEqual(status["next_action"], "wait for the Coordinator to publish its final decision")
+            self.publish_fake_decision(sent[0], current, "proposal")
+            staged = current / ".coordinator-decision.tmp"; staged.write_text("staging")
+            rc, status = cli("status"); self.assertEqual(rc, 0); self.assertEqual(status["trigger_status"], "awaiting_publication"); self.assertEqual(status["next_action"], "wait for the Coordinator to publish its final decision")
+            staged.unlink()
+            rc, status = cli("status"); self.assertEqual(rc, 0); self.assertEqual(status["pending_proposal"], "awaiting_approval"); self.assertIn("approve-next", status["next_action"])
+            final = json.loads((current / "coordinator_decision.json").read_text()); final["proposal_sha256"] = "stale"; self.write_json(current / "coordinator_decision.json", final)
+            rc, status = cli("status"); self.assertEqual(rc, 0); self.assertEqual(status["pending_proposal"], "invalid"); self.assertEqual(status["next_action"], "inspect proposal evidence")
+            (current / "coordinator_decision.json").write_text("{bad")
+            rc, status = cli("status"); self.assertEqual(rc, 0); self.assertEqual(status["pending_proposal"], "invalid"); self.assertEqual(status["next_action"], "inspect proposal evidence")
+        self.assertEqual(len(sent), 1); self.assertFalse((current / "proposal_approval.json").exists())
+
+    def test_driver_refused_enrollment_preserves_manual_approval(self):
+        args, _ = self.prepare_approved_correction()
+        root, config, authority, approval, current, history, state_path = args
+        before = {p:p.read_bytes() for p in current.rglob("*") if p.is_file()}; state_before = state_path.read_bytes()
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", side_effect=AssertionError("unexpected send")):
+            for command in (["orchestrate.py", "drive", "--ready", "coordinator", "--readiness-id", "stale", "--timeout", "0"], ["orchestrate.py", "drive", "--timeout", "0"]):
+                with mock.patch.object(sys, "argv", command): self.assertEqual(ORCHESTRATOR.main(), 2)
+        self.assertEqual(before, {p:p.read_bytes() for p in current.rglob("*") if p.is_file()}); self.assertEqual(state_path.read_bytes(), state_before)
+        with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.rollover_correction(*args), 0)
+
+    def test_driver_enrollment_does_not_rebaseline_changed_history(self):
+        args, _ = self.prepare_approved_correction()
+        root, config, authority, approval, current, history, state_path = args
+        with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.rollover_correction(*args), 0)
+        archived = history / "001" / "dev_report.md"; original_write = ORCHESTRATOR.write_json
+        def corrupt_after_session(path, value):
+            original_write(path, value)
+            if path == ORCHESTRATOR.session_path(current) and value.get("driver_managed") is True: archived.write_text("changed history")
+        before_state = state_path.read_bytes(); out = io.StringIO()
+        token, _ = ORCHESTRATOR.readiness_identity(ORCHESTRATOR.load_saved_state(state_path, config), ORCHESTRATOR.load_supervised_session(current), current, "developer")
+        with contextlib.redirect_stdout(out), mock.patch.object(ORCHESTRATOR, "write_json", side_effect=corrupt_after_session), mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0"]):
+            self.assertEqual(ORCHESTRATOR.main(), 2)
+        self.assertEqual(state_path.read_bytes(), before_state)
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", side_effect=AssertionError("unexpected send")), mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--ready", "developer", "--readiness-id", token, "--timeout", "0"]):
+            self.assertEqual(ORCHESTRATOR.main(), 2)
+
+    def test_driver_draft_cannot_be_accepted_through_manual_cli(self):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        def launch(spec): return {"window":"w", "tab":"t2", "session":"s2", "result":"role_delivery_confirmed"}
+        def send(spec):
+            self.write_json(current / ".developer.json", {"status":"DONE", "summary":"draft", "files_changed":[], "validation":[], "self_check":[], "known_issues":[], "commit_or_diff_reference":None, "human_category":None})
+            return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        out = io.StringIO()
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", send), contextlib.redirect_stdout(out):
+            with mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0"]): ORCHESTRATOR.main()
+            token = json.loads(out.getvalue().splitlines()[-1])["readiness_id"]
+            with mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--ready", "developer", "--readiness-id", token, "--timeout", "0"]): ORCHESTRATOR.main()
+            before = state_path.read_bytes(), (current / "supervised_session.json").read_bytes()
+            with mock.patch.object(sys, "argv", ["orchestrate.py", "accept", "developer"]): self.assertEqual(ORCHESTRATOR.main(), 2)
+        self.assertEqual(before, (state_path.read_bytes(), (current / "supervised_session.json").read_bytes())); self.assertFalse((current / "dev_report.md").exists())
+
+    def test_plain_drive_refuses_active_manual_turn_without_changing_evidence(self):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        args = (root, config, authority, approval, current, history, state_path)
+        def launch(spec): return {"window":"w", "tab":"t2", "session":"s2", "result":"role_delivery_confirmed"}
+        def sender(spec): return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ORCHESTRATOR.launch_staged_role(root, config, authority, current, history, state_path, "developer", launch), 0)
+            self.assertEqual(ORCHESTRATOR.trigger_staged_role(*args, "developer", True, sender), 0)
+        before = state_path.read_bytes(), (current / "supervised_session.json").read_bytes()
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0"]): self.assertEqual(ORCHESTRATOR.main(), 2)
+        self.assertEqual(before, (state_path.read_bytes(), (current / "supervised_session.json").read_bytes()))
+        self.write_json(current / ".developer.json", {"status":"DONE", "summary":"done", "files_changed":[], "validation":[], "self_check":[], "known_issues":[], "commit_or_diff_reference":None, "human_category":None})
+        with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.supervised_accept(*args, "developer"), 0)
+
+    def check_managed_publication_required_for_both_commands(self, target):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        def launch(spec): return {"window":"w", "tab":"t2" if spec["role"] == "developer" else "t3", "session":"s2" if spec["role"] == "developer" else "s3", "result":"role_delivery_confirmed"}
+        sends = []
+        def send(spec):
+            fields = json.loads(spec["payload"].split(": ", 1)[1]); role = "developer" if spec["payload"].startswith("do next prompt ") else "reviewer"
+            value = {"status":"DONE", "summary":"done", "files_changed":[], "validation":[], "self_check":[], "known_issues":[], "commit_or_diff_reference":None, "human_category":None} if role == "developer" else {"verdict":"APPROVED", "summary":"ok", "findings":[], "evidence":[], "human_reason":None, "human_category":None}
+            self.write_json(Path(fields["report"]), value); sends.append((role, spec))
+            if role != target: self.publish_fake_report(spec, role)
+            return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        def cli(*opts):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", ["orchestrate.py", *opts]): rc = ORCHESTRATOR.main()
+            return rc, json.loads(out.getvalue().splitlines()[-1])
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", send):
+            _, result = cli("drive", "--timeout", "0")
+            _, result = cli("drive", "--timeout", "0", "--ready", "developer", "--readiness-id", result["readiness_id"])
+            if target == "reviewer":
+                self.assertEqual(result["role"], "reviewer")
+                _, result = cli("drive", "--timeout", "0", "--ready", "reviewer", "--readiness-id", result["readiness_id"])
+            self.assertEqual(result["state"], "TIMEOUT")
+            before = state_path.read_bytes(), (current / "supervised_session.json").read_bytes()
+            self.assertEqual(cli("drive", "--timeout", "0")[1]["state"], "TIMEOUT")
+            rc, status = cli("status"); self.assertEqual(rc, 0); self.assertEqual(status["trigger_status"], "awaiting_publication"); self.assertNotIn("accept " + target, status["next_action"])
+            self.assertEqual(cli("accept", target)[0], 2)
+            staged = current / ("." + target + "-publication.tmp"); staged.write_text("partial")
+            self.assertEqual(cli("accept", target)[0], 2); staged.unlink()
+            self.assertEqual(before, (state_path.read_bytes(), (current / "supervised_session.json").read_bytes()))
+            self.publish_fake_report(sends[-1][1], target)
+            self.assertEqual(cli("accept", target)[0], 0)
+            self.assertEqual(cli("accept", target)[0], 2)
+
+    def test_managed_developer_publication_required_through_both_commands(self): self.check_managed_publication_required_for_both_commands("developer")
+    def test_managed_reviewer_publication_required_through_both_commands(self): self.check_managed_publication_required_for_both_commands("reviewer")
+
+    def test_driver_human_required_is_intervention_pause(self):
+        self.exercise_drive_cli("APPROVED", human_required=True)
+
+    def prepare_driver_proposal_finality(self, outcome, kind="correction"):
+        args, identity = self.prepare_approved_correction(approve=False) if kind == "correction" else self.prepare_approved_next_task(approve=False)
+        root, config, authority, approval, current, history, state_path = args
+        session = ORCHESTRATOR.load_supervised_session(current); guard = session["completion_guard"]
+        session["driver_managed"] = True
+        session.setdefault("trigger_attempts", {})["coordinator"] = {"status":"confirmed", "id":"fake-coordinator-delivery"}
+        ORCHESTRATOR.record_completion_guard(root, current, history, state_path, session, guard["project"], guard["excluded_sha256"], expected_files=guard["files"], expected_state_sha256=guard["state_sha256"])
+        final = {"outcome":outcome, "iteration":identity["iteration"], "snapshot_sha256":identity["snapshot_sha256"], "delivery_id":"fake-coordinator-delivery", "summary_sha256":identity["summary_sha256"], "proposal_sha256":identity["proposal_sha256"], "scope_sha256":identity.get("scope_sha256")}
+        if outcome is not None: self.write_json(current / "coordinator_decision.json", final)
+        return args, identity, final
+
+    def check_driver_finality_blocks_cli(self, outcome, kind="correction"):
+        args, identity, _ = self.prepare_driver_proposal_finality(outcome, kind)
+        root, config, authority, approval, current, history, state_path = args
+        original = authority.read_bytes(), state_path.read_bytes(), {p:p.read_bytes() for p in history.rglob("*") if p.is_file()}
+        def cli(*opts):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", ["orchestrate.py", *opts]): rc = ORCHESTRATOR.main()
+            return rc, json.loads(out.getvalue().splitlines()[-1])
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", side_effect=AssertionError("unexpected send")):
+            rc, status = cli("status"); self.assertEqual(rc, 0); self.assertNotIn("approve-next", status["next_action"])
+            self.assertEqual(cli("proposal")[0], 2)
+            scope = ("--scope-sha256", identity["scope_sha256"], "--confirm-correction-scope") if kind == "correction" else ()
+            self.assertEqual(cli("approve-next", "--run-id", identity["run_id"], "--iteration", str(identity["iteration"]), "--proposal-sha256", identity["proposal_sha256"], *scope)[0], 2)
+            self.assertEqual(cli("rollover-correction" if kind == "correction" else "rollover-next-task")[0], 2)
+        self.assertFalse((current / "proposal_approval.json").exists())
+        self.assertEqual(original, (authority.read_bytes(), state_path.read_bytes(), {p:p.read_bytes() for p in history.rglob("*") if p.is_file()}))
+
+    def test_driver_finality_missing_blocks_all_cli_paths(self): self.check_driver_finality_blocks_cli(None)
+    def test_driver_finality_human_required_blocks_all_cli_paths(self): self.check_driver_finality_blocks_cli("human_required")
+    def test_driver_finality_complete_blocks_all_cli_paths(self): self.check_driver_finality_blocks_cli("complete")
+    def test_driver_next_task_finality_missing_blocks_all_cli_paths(self): self.check_driver_finality_blocks_cli(None, "next_task")
+
+    def test_driver_finality_revalidated_after_approval_before_rollover(self):
+        args, identity, final = self.prepare_driver_proposal_finality("proposal")
+        root, config, authority, approval, current, history, state_path = args
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ORCHESTRATOR.approve_proposal(*args, identity["run_id"], identity["iteration"], identity["proposal_sha256"], identity["scope_sha256"], True), 0)
+        saved = authority.read_bytes(), state_path.read_bytes(), (current / "proposal_approval.json").read_bytes()
+        final["outcome"] = "human_required"; self.write_json(current / "coordinator_decision.json", final)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(sys, "argv", ["orchestrate.py", "rollover-correction"]):
+            self.assertEqual(ORCHESTRATOR.main(), 2)
+        self.assertIn("decision", json.loads(output.getvalue())["reason"])
+        self.assertEqual(saved, (authority.read_bytes(), state_path.read_bytes(), (current / "proposal_approval.json").read_bytes()))
+
+    def test_driver_finality_rejects_stale_identity_and_staging(self):
+        args, identity, final = self.prepare_driver_proposal_finality("proposal")
+        root, config, authority, approval, current, history, state_path = args
+        for field in ("iteration", "snapshot_sha256", "delivery_id", "summary_sha256", "proposal_sha256", "scope_sha256"):
+            stale = dict(final); stale[field] = "stale"; self.write_json(current / "coordinator_decision.json", stale)
+            with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.pending_proposal(*args), 2, field)
+        self.write_json(current / "coordinator_decision.json", final)
+        (current / ".coordinator-decision.tmp").write_text("unfinished")
+        with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.pending_proposal(*args), 2)
+        self.assertFalse((current / "proposal_approval.json").exists())
+
+    def check_driver_final_proposal_rolls_over(self, kind):
+        args, identity, final = self.prepare_driver_proposal_finality("proposal", kind)
+        root, config, authority, approval, current, history, state_path = args
+        before = authority.read_bytes(); original_history = {p:p.read_bytes() for p in history.rglob("*") if p.is_file()}
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", side_effect=AssertionError("unexpected send")):
+            self.assertEqual(ORCHESTRATOR.pending_proposal(*args), 0)
+            if kind == "correction":
+                self.assertEqual(ORCHESTRATOR.approve_proposal(*args, identity["run_id"], identity["iteration"], identity["proposal_sha256"], identity["scope_sha256"], True), 0)
+            else:
+                self.assertEqual(ORCHESTRATOR.approve_proposal(*args, identity["run_id"], identity["iteration"], identity["proposal_sha256"]), 0)
+            self.assertEqual(authority.read_bytes(), before)
+            self.assertEqual((ORCHESTRATOR.rollover_correction if kind == "correction" else ORCHESTRATOR.rollover_next_task)(*args), 0)
+        self.assertEqual(ORCHESTRATOR.digest(authority.read_bytes()), identity["proposal_sha256"])
+        for path, contents in original_history.items(): self.assertEqual(path.read_bytes(), contents)
+
+    def test_driver_final_correction_explicit_approval_and_rollover(self): self.check_driver_final_proposal_rolls_over("correction")
+    def test_driver_final_next_task_explicit_approval_and_rollover(self): self.check_driver_final_proposal_rolls_over("next_task")
+
+    def test_drive_rejects_unbound_readiness_confirmation(self):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        def launch(spec): return {"window":"w", "tab":"t2" if spec["role"] == "developer" else "t3", "session":"s2" if spec["role"] == "developer" else "s3", "result":"role_delivery_confirmed"}
+        sends = []
+        def send(spec): sends.append(spec); return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", send), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0"]): self.assertEqual(ORCHESTRATOR.main(), 2)
+            with mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--ready", "developer", "--timeout", "0"]): self.assertEqual(ORCHESTRATOR.main(), 2)
+        self.assertEqual(sends, [])
+
+    def test_drive_readiness_rejects_changed_destination_and_accepts_fresh(self):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        def launch(spec): return {"window":"w", "tab":"t2", "session":"s2", "result":"role_delivery_confirmed"}
+        sends = []
+        def send(spec): sends.append(spec); return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        def cli(*opts):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0", *opts]): rc = ORCHESTRATOR.main()
+            return rc, json.loads(output.getvalue().splitlines()[-1])
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", send):
+            _, old = cli()
+            tabs = json.loads((current / "tabs.json").read_text()); tabs["roles"][1].update(tab="new-tab", session="new-session"); self.write_json(current / "tabs.json", tabs)
+            state = ORCHESTRATOR.load_saved_state(state_path, config); ORCHESTRATOR.record_runtime_guard(current, history, state_path, state, "developer")
+            rc, result = cli("--ready", "developer", "--readiness-id", old["readiness_id"])
+            self.assertEqual(rc, 2); self.assertIn("readiness confirmation", result["reason"]); self.assertEqual(sends, [])
+            _, fresh = cli(); self.assertEqual(fresh["destination"]["session"], "new-session")
+            rc, result = cli("--ready", "developer", "--readiness-id", fresh["readiness_id"])
+            self.assertEqual((rc, result["state"]), (2, "TIMEOUT")); self.assertEqual(len(sends), 1)
+
+    def test_drive_readiness_replay_after_rollover_is_rejected(self):
+        args, _ = self.prepare_approved_correction()
+        root, config, authority, approval, current, history, state_path = args
+        state = ORCHESTRATOR.load_saved_state(state_path, config); session = ORCHESTRATOR.load_supervised_session(current)
+        old, _ = ORCHESTRATOR.readiness_identity(state, session, current, "developer")
+        with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.rollover_correction(*args), 0)
+        sends = []; out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", sends.append), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0", "--ready", "developer", "--readiness-id", old]):
+            self.assertEqual(ORCHESTRATOR.main(), 2)
+        self.assertIn("readiness confirmation", json.loads(out.getvalue())["reason"]); self.assertEqual(sends, [])
+
+    def publish_fake_report(self, spec, role):
+        fields = json.loads(spec["payload"].split(": ", 1)[1])
+        self.write_json(Path(fields["publication"]), {"role":role, "iteration":fields["iteration"], "snapshot_sha256":fields["snapshot_sha256"], "delivery_id":fields["delivery_id"], "report_sha256":ORCHESTRATOR.digest(Path(fields["report"]).read_bytes())})
+
+    def publish_fake_decision(self, spec, current, outcome):
+        fields = json.loads(spec["payload"].split(": ", 1)[1])
+        decision = {"outcome":outcome, "iteration":fields["iteration"], "snapshot_sha256":fields["snapshot_sha256"], "delivery_id":fields["delivery_id"], "summary_sha256":ORCHESTRATOR.digest((current / "coordinator_summary.md").read_bytes())}
+        if outcome == "proposal":
+            decision["proposal_sha256"] = ORCHESTRATOR.digest((current / "coordinator_proposal.md").read_bytes())
+            scope = current / "correction_scope.json"
+            decision["scope_sha256"] = ORCHESTRATOR.digest(scope.read_bytes()) if scope.exists() else None
+        self.write_json(current / "coordinator_decision.json", decision)
+
+    def test_drive_waits_for_explicit_report_publication(self):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        def launch(spec): return {"window":"w", "tab":"t2" if spec["role"] == "developer" else "t3", "session":"s2" if spec["role"] == "developer" else "s3", "result":"role_delivery_confirmed"}
+        sent = []
+        def send(spec):
+            sent.append(spec)
+            self.write_json(current / ".developer.json", {"status":"DONE", "summary":"draft", "files_changed":[], "validation":[], "self_check":[], "known_issues":[], "commit_or_diff_reference":None, "human_category":None})
+            return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        output = io.StringIO()
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", send), contextlib.redirect_stdout(output):
+            with mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0"]): ORCHESTRATOR.main()
+            token = json.loads(output.getvalue().splitlines()[-1])["readiness_id"]
+            with mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--ready", "developer", "--readiness-id", token, "--timeout", "0"]): ORCHESTRATOR.main()
+            with mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0"]): ORCHESTRATOR.main()
+        self.assertFalse((current / "dev_report.md").exists())
+        self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["state"], "TIMEOUT")
+        self.publish_fake_report(sent[0], "developer")
+        output = io.StringIO()
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), contextlib.redirect_stdout(output), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0"]):
+            self.assertEqual(ORCHESTRATOR.main(), 2)
+        self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["role"], "reviewer")
+        self.assertTrue((current / "dev_report.md").exists()); self.assertEqual(len(sent), 1)
+
+    def test_drive_malformed_final_report_stops(self):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        def launch(spec): return {"window":"w", "tab":"t2", "session":"s2", "result":"role_delivery_confirmed"}
+        def send(spec):
+            (current / ".developer.json").write_text("{bad")
+            self.publish_fake_report(spec, "developer")
+            return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        out = io.StringIO()
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", send), contextlib.redirect_stdout(out):
+            with mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0"]): ORCHESTRATOR.main()
+            token = json.loads(out.getvalue().splitlines()[-1])["readiness_id"]
+            with mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--ready", "developer", "--readiness-id", token, "--timeout", "0"]): self.assertEqual(ORCHESTRATOR.main(), 2)
+        self.assertEqual(json.loads(state_path.read_text())["status"], "HUMAN_REQUIRED")
+        self.assertFalse((current / "dev_report.md").exists())
+
+    def test_drive_accepts_explicit_completed_scope_with_budget_remaining(self):
+        self.exercise_drive_cli("APPROVED", completed_scope=True)
+
+    def test_drive_cli_launches_developer_then_requests_readiness(self):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        launches = []
+        def launch(spec):
+            launches.append(spec)
+            return {"window":"w", "tab":"t2", "session":"s2", "result":"role_delivery_confirmed"}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0"]):
+            self.assertEqual(ORCHESTRATOR.main(), 2)
+        result = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual(result["state"], "READINESS_REQUIRED", output.getvalue())
+        self.assertEqual(result["role"], "developer")
+        self.assertIn("--ready developer", result["next_action"])
+        self.assertEqual(len(launches), 1)
+
+    def test_drive_cli_in_initialized_project(self):
+        target = self.root / "drive-project"
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(sys, "argv", ["orchestrate.py", "init", "--project-root", str(target), "--init-git"]):
+            self.assertEqual(ORCHESTRATOR.main(), 0)
+        for role in ("coordinator", "developer", "reviewer"):
+            instructions = (target / ".agent" / "roles" / (role + ".md")).read_text()
+            self.assertIn("driver_managed", instructions); self.assertIn("matching delivery", instructions)
+        subprocess.run(["git", "add", "."], cwd=target, check=True)
+        subprocess.run(["git", "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "fixture"], cwd=target, check=True)
+        config, root = ORCHESTRATOR.load_config(target / ".agent" / "controller_config.json")
+        authority, approval, current, history, state_path = ORCHESTRATOR.locations(root, config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ORCHESTRATOR.start_supervised(root, config, authority, approval, current, history, state_path, lambda _: {"window":"w", "tab":"t1", "session":"s1", "elapsed_seconds":0, "result":"coordinator_delivery_confirmed"}, task_limit=2, attempt_limit=2), 0)
+            self.write_json(current / ".coordinator.json", {"status":"CONTINUE", "summary":"go", "next_prompt":None, "human_reason":None, "human_category":None})
+            self.assertEqual(ORCHESTRATOR.supervised_accept(root, config, authority, approval, current, history, state_path, "coordinator"), 0)
+        def launch(spec): return {"window":"w", "tab":"t2", "session":"s2", "result":"role_delivery_confirmed"}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0"]):
+            self.assertEqual(ORCHESTRATOR.main(), 2)
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["role"], "developer")
+        def cli(*opts):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(sys, "argv", ["orchestrate.py", *opts]): rc = ORCHESTRATOR.main()
+            return rc, json.loads(output.getvalue().splitlines()[-1])
+        rc, status = cli("status"); self.assertEqual(rc, 0)
+        self.assertEqual(status["next_action"], "run orchestr8 drive to inspect the destination and obtain its readiness continuation")
+        (current / ".developer.json").write_text('{"draft": true}')
+        rc, status = cli("status"); self.assertEqual(rc, 0)
+        self.assertEqual(status["next_action"], "unexpected role output without a confirmed delivery; inspect and preserve evidence")
+        state_before = state_path.read_bytes(), (current / "supervised_session.json").read_bytes()
+        with mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", side_effect=AssertionError("unexpected dispatch")):
+            self.assertEqual(cli("accept", "developer")[0], 2)
+            self.assertEqual(cli("drive", "--timeout", "0")[0], 2)
+        self.assertEqual(state_before, (state_path.read_bytes(), (current / "supervised_session.json").read_bytes()))
+
+    def test_managed_rollover_readiness_requires_delivery_context(self):
+        args, _ = self.prepare_approved_correction()
+        root, config, authority, approval, current, history, state_path = args
+        with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.rollover_correction(*args), 0)
+        session = ORCHESTRATOR.load_supervised_session(current); attempt_id = session["attempt_id"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0"]): self.assertEqual(ORCHESTRATOR.main(), 2)
+        with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.ready_developer(*args, attempt_id), 2)
+        token = json.loads(out.getvalue().splitlines()[-1])["readiness_id"]
+        def sender(spec): return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", sender), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0", "--ready", "developer", "--readiness-id", token]): self.assertEqual(ORCHESTRATOR.main(), 2)
+        delivery = ORCHESTRATOR.load_supervised_session(current)["trigger_attempts"]["developer"]["id"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ORCHESTRATOR.ready_developer(*args, attempt_id, "wrong"), 2)
+            self.assertEqual(ORCHESTRATOR.ready_developer(*args, attempt_id, delivery), 0)
+
+    def test_initialized_cli_follows_managed_guidance_through_publication(self):
+        ORCHESTRATOR.clean_baseline = self.old_clean
+        target = self.root / "healthy-project"
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(sys, "argv", ["orchestrate.py", "init", "--project-root", str(target), "--init-git"]): self.assertEqual(ORCHESTRATOR.main(), 0)
+        subprocess.run(["git", "add", "."], cwd=target, check=True)
+        subprocess.run(["git", "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "fixture"], cwd=target, check=True)
+        config, root = ORCHESTRATOR.load_config(target / ".agent" / "controller_config.json")
+        authority, approval, current, history, state_path = ORCHESTRATOR.locations(root, config)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ORCHESTRATOR.start_supervised(root, config, authority, approval, current, history, state_path, lambda _: {"window":"w", "tab":"t1", "session":"s1", "elapsed_seconds":0, "result":"coordinator_delivery_confirmed"}, task_limit=2, attempt_limit=2), 0)
+            self.write_json(current / ".coordinator.json", {"status":"CONTINUE", "summary":"go", "next_prompt":None, "human_reason":None, "human_category":None})
+            self.assertEqual(ORCHESTRATOR.supervised_accept(root, config, authority, approval, current, history, state_path, "coordinator"), 0)
+        def launch(spec): return {"window":"w", "tab":"t2" if spec["role"] == "developer" else "t3", "session":"s2" if spec["role"] == "developer" else "s3", "result":"role_delivery_confirmed"}
+        sends = []
+        def sender(spec):
+            sends.append(spec)
+            self.write_json(current / ".developer.json", {"status":"DONE", "summary":"done", "files_changed":[], "validation":[], "self_check":[], "known_issues":[], "commit_or_diff_reference":None, "human_category":None})
+            return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        def cli(*opts):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), mock.patch.object(sys, "argv", ["orchestrate.py", *opts]): rc = ORCHESTRATOR.main()
+            return rc, json.loads(output.getvalue().splitlines()[-1])
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", sender):
+            _, paused = cli("drive", "--timeout", "0")
+            self.assertEqual(cli("status")[1]["next_action"], "run orchestr8 drive to inspect the destination and obtain its readiness continuation")
+            command = shlex.split(paused["next_action"].split("then run: ", 1)[1]); self.assertEqual(command[0], "orchestr8")
+            rc, waiting = cli(*command[1:], "--timeout", "0"); self.assertEqual((rc, waiting["state"]), (2, "TIMEOUT"))
+            context = json.loads(sends[0]["payload"].split(": ", 1)[1]); recorded = ORCHESTRATOR.load_supervised_session(current)["trigger_attempts"]["developer"]
+            self.assertEqual({key:context[key] for key in ("role", "delivery_id", "iteration", "snapshot_sha256", "destination")}, {"role":recorded["role"], "delivery_id":recorded["id"], "iteration":recorded["iteration"], "snapshot_sha256":recorded["snapshot_sha256"], "destination":recorded["destination"]})
+            self.assertEqual(cli("status")[1]["next_action"], "wait for the role to publish its final report before accepting")
+            self.publish_fake_report(sends[0], "developer")
+            accepted = cli("accept", "developer"); self.assertEqual(accepted[0], 0, accepted)
+            self.assertEqual(cli("status")[1]["next_action"], "run orchestr8 drive")
+            self.assertEqual(cli("drive", "--timeout", "0")[1]["role"], "reviewer")
+        self.assertEqual(len(sends), 1)
+
+    def test_inherited_role_assets_require_managed_delivery_context(self):
+        for name in ("developer", "reviewer", "coordinator"):
+            text = (ROOT / ".agent" / "roles" / (name + ".md")).read_text()
+            self.assertIn("driver_managed", text, name)
+            self.assertIn("matching delivery", text, name)
+
+    def test_managed_stage_guidance_distinguishes_draft_and_final(self):
+        current = self.root / "guidance"; current.mkdir()
+        session = {"driver_managed":True, "trigger_attempts":{}}
+        for role in ("developer", "reviewer", "coordinator"):
+            output = current / ("coordinator_summary.md" if role == "coordinator" else "." + role + ".json")
+            self.assertEqual(ORCHESTRATOR.trigger_view(session, role, output)[1], "run orchestr8 drive to inspect the destination and obtain its readiness continuation")
+            output.write_text("draft")
+            self.assertEqual(ORCHESTRATOR.trigger_view(session, role, output)[1], "unexpected role output without a confirmed delivery; inspect and preserve evidence")
+            session["trigger_attempts"][role] = {"status":"confirmed"}
+            expected = "wait for the Coordinator to publish its final decision" if role == "coordinator" else "wait for the role to publish its final report before accepting"
+            self.assertEqual(ORCHESTRATOR.trigger_view(session, role, output)[1], expected)
+            output.unlink(); session["trigger_attempts"].pop(role)
+
+    def test_manual_status_retains_standalone_guidance(self):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        def launch(spec): return {"window":"w", "tab":"t2", "session":"s2", "result":"role_delivery_confirmed"}
+        with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.launch_staged_role(root, config, authority, current, history, state_path, "developer", launch), 0)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output): self.assertEqual(ORCHESTRATOR.supervised_view(root, config, current, history, state_path, "status"), 0)
+        self.assertEqual(json.loads(output.getvalue())["next_action"], "trigger developer --ready after checking the tab; manual phrase remains supported")
+
+    def exercise_drive_cli(self, verdict, delayed_proposal=False, completed_scope=False, human_required=False):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        args = (root, config, authority, approval, current, history, state_path)
+        launches, sends, coordinator_spec = [], [], []
+        def launch(spec):
+            launches.append(spec["role"])
+            return {"window":"w", "tab":"t2" if spec["role"] == "developer" else "t3", "session":"s2" if spec["role"] == "developer" else "s3", "result":"role_delivery_confirmed"}
+        def send(spec):
+            role = {"do next prompt":"developer", "review latest":"reviewer", "coordinate latest":"coordinator"}[spec["payload"].split(" Controller context", 1)[0]]
+            sends.append((role, spec["window"], spec["tab"], spec["session"]))
+            session = json.loads((current / "supervised_session.json").read_text())
+            if role == "developer":
+                self.write_json(current / session.get("report_slots", {}).get(role, ".developer.json"), {"status":"DONE", "summary":"done", "files_changed":[], "validation":[], "self_check":[], "known_issues":[], "commit_or_diff_reference":None, "human_category":None})
+            elif role == "reviewer":
+                self.write_json(current / session.get("report_slots", {}).get(role, ".reviewer.json"), {"verdict":verdict, "summary":"review", "findings":["defect"] if verdict == "CHANGES_REQUIRED" else [], "evidence":[], "human_reason":None, "human_category":None})
+            else:
+                (current / "coordinator_summary.md").write_text("Summary\n")
+                if human_required:
+                    self.publish_fake_decision(spec, current, "human_required")
+                elif completed_scope:
+                    self.publish_fake_decision(spec, current, "complete")
+                elif not delayed_proposal:
+                    if verdict == "CHANGES_REQUIRED": self.write_correction_scope(args, "Fix defect")
+                    else: (current / "coordinator_proposal.md").write_text("Next task\n")
+                    self.publish_fake_decision(spec, current, "proposal")
+                coordinator_spec.append(spec)
+            if role in ("developer", "reviewer"): self.publish_fake_report(spec, role)
+            return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        token = [None]
+        def cli(*options):
+            out = io.StringIO()
+            if "--ready" in options: options = (*options, "--readiness-id", token[0])
+            with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0", *options]): rc = ORCHESTRATOR.main()
+            result = json.loads(out.getvalue().splitlines()[-1])
+            if result.get("state") == "READINESS_REQUIRED": token[0] = result["readiness_id"]
+            return rc, result
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", send):
+            rc, result = cli(); self.assertEqual((rc, result["role"]), (2, "developer"))
+            self.assertIs(json.loads((current / "supervised_session.json").read_text())["driver_managed"], True)
+            rc, result = cli("--ready", "developer"); self.assertEqual((rc, result["role"]), (2, "reviewer"))
+            rc, result = cli("--ready", "reviewer"); self.assertEqual((rc, result["role"]), (2, "coordinator"))
+            rc, result = cli("--ready", "coordinator")
+            if human_required:
+                self.assertEqual((rc, result["state"], result["decision"]), (2, "HUMAN_REQUIRED", "human_required"))
+                self.assertFalse((current / "proposal_approval.json").exists())
+                return
+            if completed_scope:
+                if verdict == "CHANGES_REQUIRED":
+                    self.assertEqual(rc, 2); self.assertIn("unresolved review findings", result["reason"])
+                    self.assertFalse((current / "proposal_approval.json").exists())
+                    return
+                self.assertEqual((rc, result["state"], result["decision"]), (0, "COMPLETED", "complete"))
+                return
+            if delayed_proposal:
+                self.assertEqual((rc, result["state"]), (2, "TIMEOUT"))
+                if verdict == "CHANGES_REQUIRED": self.write_correction_scope(args, "Fix defect")
+                else: (current / "coordinator_proposal.md").write_text("Next task\n")
+                self.publish_fake_decision(coordinator_spec[0], current, "proposal")
+                rc, result = cli()
+            self.assertEqual((rc, result["state"]), (0, "HUMAN_DECISION"))
+            self.assertEqual(result["decision"], "correction" if verdict == "CHANGES_REQUIRED" else "next_task")
+            rc, repeat = cli(); self.assertEqual((rc, repeat["state"]), (0, "HUMAN_DECISION"))
+        self.assertEqual(launches, ["developer", "reviewer"])
+        self.assertEqual(sends, [("developer", "w", "t2", "s2"), ("reviewer", "w", "t3", "s3"), ("coordinator", "w", "t1", "s1")])
+        self.assertTrue((history / "001" / "dev_report.md").is_file()); self.assertTrue((history / "001" / "review_report.md").is_file())
+        self.assertFalse((current / "proposal_approval.json").exists()); self.assertEqual(authority.read_text(), "task-one\n")
+
+    def test_drive_cli_correction_handoff(self):
+        self.exercise_drive_cli("CHANGES_REQUIRED")
+
+    def test_drive_cli_next_task_handoff(self):
+        self.exercise_drive_cli("APPROVED")
+
+    def test_drive_cli_waits_for_proposal_after_summary(self):
+        self.exercise_drive_cli("CHANGES_REQUIRED", delayed_proposal=True)
+
+    def test_drive_rejects_completion_with_unresolved_review_findings(self):
+        self.exercise_drive_cli("CHANGES_REQUIRED", completed_scope=True)
+
+    def test_drive_cli_timeout_resumes_without_duplicate_and_refuses_concurrency(self):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        def launch(spec): return {"window":"w", "tab":"t2" if spec["role"] == "developer" else "t3", "session":"s2" if spec["role"] == "developer" else "s3", "result":"role_delivery_confirmed"}
+        sent = []
+        def send(spec):
+            sent.append(spec)
+            return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        token = [None]
+        def cli(*options):
+            out = io.StringIO()
+            if "--ready" in options: options = (*options, "--readiness-id", token[0])
+            with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0", *options]): rc = ORCHESTRATOR.main()
+            result = json.loads(out.getvalue().splitlines()[-1])
+            if result.get("state") == "READINESS_REQUIRED": token[0] = result["readiness_id"]
+            return rc, result
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", send):
+            self.assertEqual(cli()[1]["state"], "READINESS_REQUIRED")
+            self.assertEqual(cli("--ready", "developer")[1]["state"], "TIMEOUT")
+            self.assertEqual(cli()[1]["state"], "TIMEOUT")
+            self.assertEqual(len(sent), 1)
+            fd = os.open(state_path.parent, os.O_RDONLY)
+            try:
+                ORCHESTRATOR.fcntl.flock(fd, ORCHESTRATOR.fcntl.LOCK_EX | ORCHESTRATOR.fcntl.LOCK_NB)
+                self.assertIn("another attempt driver", cli()[1]["reason"])
+            finally:
+                ORCHESTRATOR.fcntl.flock(fd, ORCHESTRATOR.fcntl.LOCK_UN); os.close(fd)
+            self.write_json(current / ".developer.json", {"status":"DONE", "summary":"done", "files_changed":[], "validation":[], "self_check":[], "known_issues":[], "commit_or_diff_reference":None, "human_category":None})
+            self.publish_fake_report(sent[0], "developer")
+            # Late report is accepted without a second Developer delivery.
+            self.assertEqual(cli()[1]["role"], "reviewer")
+            self.assertEqual(len(sent), 1)
+
+    def test_drive_cli_interrupted_delivery_requires_inspection(self):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        def launch(spec): return {"window":"w", "tab":"t2", "session":"s2", "result":"role_delivery_confirmed"}
+        token = [None]
+        def cli(*options):
+            out = io.StringIO()
+            if "--ready" in options: options = (*options, "--readiness-id", token[0])
+            with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0", *options]): rc = ORCHESTRATOR.main()
+            result = json.loads(out.getvalue().splitlines()[-1])
+            if result.get("state") == "READINESS_REQUIRED": token[0] = result["readiness_id"]
+            return rc, result
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch):
+            self.assertEqual(cli()[1]["state"], "READINESS_REQUIRED")
+            with mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt): cli("--ready", "developer")
+            with mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", side_effect=AssertionError("must not resend")):
+                rc, result = cli()
+            self.assertEqual(rc, 2); self.assertIn("prepared or uncertain", result["reason"])
+            session = json.loads((current / "supervised_session.json").read_text())
+            self.assertEqual(session["trigger_attempts"]["developer"]["status"], "prepared")
+
+    def test_drive_cli_stops_on_unsafe_developer_result(self):
+        config, root, authority, approval, current, history, state_path = self.prepare_staged_fixture()
+        def launch(spec): return {"window":"w", "tab":"t2", "session":"s2", "result":"role_delivery_confirmed"}
+        sends = []
+        def send(spec):
+            sends.append(spec)
+            self.write_json(current / ".developer.json", {"status":"HUMAN_REQUIRED", "summary":"unsafe change", "files_changed":[], "validation":[], "self_check":[], "known_issues":[], "commit_or_diff_reference":None, "human_category":"unsafe_or_unexpected_diff"})
+            self.publish_fake_report(spec, "developer")
+            return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        token = [None]
+        def cli(*options):
+            out = io.StringIO()
+            if "--ready" in options: options = (*options, "--readiness-id", token[0])
+            with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0", *options]): rc = ORCHESTRATOR.main()
+            result = json.loads(out.getvalue().splitlines()[-1])
+            if result.get("state") == "READINESS_REQUIRED": token[0] = result["readiness_id"]
+            return rc, result
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "bridge_environment_preflight"), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", launch), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", send):
+            self.assertEqual(cli()[1]["role"], "developer")
+            rc, result = cli("--ready", "developer")
+        self.assertEqual(rc, 2); self.assertEqual(result["category"], "unsafe_or_unexpected_diff")
+        self.assertEqual(len(sends), 1); self.assertFalse((current / "review_report.md").exists())
+
+    def test_drive_cli_rollover_attempt_stops_at_exhausted_budget(self):
+        args, _ = self.prepare_approved_next_task()
+        root, config, authority, approval, current, history, state_path = args
+        with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.rollover_next_task(*args), 0)
+        sent = []
+        def send(spec):
+            phrase = spec["payload"].split(" Controller context", 1)[0]; sent.append(phrase)
+            session = json.loads((current / "supervised_session.json").read_text())
+            if phrase == "do next prompt":
+                self.write_json(current / session["report_slots"]["developer"], {"status":"DONE", "summary":"done", "files_changed":[], "validation":[], "self_check":[], "known_issues":[], "commit_or_diff_reference":None, "human_category":None})
+                self.publish_fake_report(spec, "developer")
+            elif phrase == "review latest":
+                self.write_json(current / session["report_slots"]["reviewer"], {"verdict":"APPROVED", "summary":"ok", "findings":[], "evidence":[], "human_reason":None, "human_category":None})
+                self.publish_fake_report(spec, "reviewer")
+            else:
+                (current / "coordinator_summary.md").write_text("Budget exhausted\n")
+                self.publish_fake_decision(spec, current, "human_required")
+            return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
+        token = [None]
+        def cli(*options):
+            out = io.StringIO()
+            if "--ready" in options: options = (*options, "--readiness-id", token[0])
+            with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", ["orchestrate.py", "drive", "--timeout", "0", *options]): rc = ORCHESTRATOR.main()
+            result = json.loads(out.getvalue().splitlines()[-1])
+            if result.get("state") == "READINESS_REQUIRED": token[0] = result["readiness_id"]
+            return rc, result
+        with mock.patch.object(ORCHESTRATOR, "load_config", return_value=(config, root)), mock.patch.object(ORCHESTRATOR, "deliver_iterm_trigger", send), mock.patch.object(ORCHESTRATOR, "launch_iterm_staged_role", side_effect=AssertionError("existing tabs must be reused")):
+            self.assertEqual(cli()[1]["role"], "developer")
+            self.assertEqual(cli("--ready", "developer")[1]["role"], "reviewer")
+            self.assertEqual(cli("--ready", "reviewer")[1]["role"], "coordinator")
+            rc, result = cli("--ready", "coordinator")
+            self.assertEqual((rc, result["state"], result["decision"]), (2, "HUMAN_REQUIRED", "human_required"))
+        self.assertEqual(sent, ["do next prompt", "review latest", "coordinate latest"])
+        self.assertFalse((current / "proposal_approval.json").exists()); self.assertEqual(json.loads(state_path.read_text())["task_number"], 2)
+
     def test_legacy_policy_edit_during_developer_refuses_before_publication(self):
         original = ORCHESTRATOR.run_role; calls = []
         def run(root, current, config, name, prompt):
@@ -882,7 +1529,7 @@ class OrchestratorSafetyTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.approve_proposal(*args, identity["run_id"], identity["iteration"], identity["proposal_sha256"], identity["scope_sha256"], True), 0)
         return args, identity
 
-    def prepare_approved_next_task(self, cli_config=False):
+    def prepare_approved_next_task(self, cli_config=False, approve=True):
         args, _ = self.prepare_approved_correction(cli_config=cli_config)
         root, config, authority, approval, current, history, state_path = args
         def sender(spec): return {"result":"trigger_delivery_confirmed", "submission":"carriage_return_sent", **{k:spec[k] for k in ("window", "tab", "session")}}
@@ -900,7 +1547,8 @@ class OrchestratorSafetyTests(unittest.TestCase):
         output = io.StringIO()
         with contextlib.redirect_stdout(output): self.assertEqual(ORCHESTRATOR.pending_proposal(*args), 0)
         identity = json.loads(output.getvalue())
-        with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.approve_proposal(*args, identity["run_id"], identity["iteration"], identity["proposal_sha256"]), 0)
+        if approve:
+            with contextlib.redirect_stdout(io.StringIO()): self.assertEqual(ORCHESTRATOR.approve_proposal(*args, identity["run_id"], identity["iteration"], identity["proposal_sha256"]), 0)
         return args, identity
 
     def test_correction_without_finding_mapping_cannot_be_approved(self):
@@ -2127,6 +2775,35 @@ assert str(pathlib.Path(specs[1]['instruction'])) in m.interactive_session_comma
                 if variant == "ok": self.assertEqual([x["status"] for x in result["sends"]], ["OK", "OK"])
                 if variant == "ok": self.assertEqual(result["settle"]["requested_seconds"], 1.0)
                 if variant in ("text_nonok", "return_nonok"): self.assertEqual(result["sends"][-1]["status"], "SESSION_NOT_FOUND")
+
+    def test_bridge_cannot_distinguish_idle_from_codex_approval_dialog(self):
+        bridge = ROOT / ".agent" / "iterm_probe.py"
+        original_module, original_stdin = sys.modules.get("iterm2"), sys.stdin
+        observed = []
+        for ui_state in ("idle_input", "approval_dialog"):
+            sent, queries = [], []
+            class Session:
+                session_id = "session"
+                async def async_get_variable(self, key):
+                    queries.append(key)
+                    return "codex"
+                async def async_send_text(self, value, suppress_broadcast=False): sent.append(value)
+            class Tab: tab_id = "tab"; sessions = [Session()]
+            class Window: window_id = "window"; tabs = [Tab()]
+            async def app(_): return types.SimpleNamespace(terminal_windows=[Window()])
+            async def settle(_): pass
+            sys.modules["iterm2"] = fake_trigger_iterm(app)
+            sys.stdin = io.StringIO(json.dumps({"mode":"role_trigger", "window":"window", "tab":"tab", "session":"session", "payload":"test"}))
+            output = io.StringIO()
+            try:
+                with mock.patch("asyncio.sleep", settle), contextlib.redirect_stdout(output): exec(compile(bridge.read_text(), str(bridge), "exec"), {"__name__":"__main__"})
+            finally:
+                sys.stdin = original_stdin
+                if original_module is None: sys.modules.pop("iterm2", None)
+                else: sys.modules["iterm2"] = original_module
+            result = json.loads(output.getvalue())
+            observed.append((ui_state, result["result"], queries, sent))
+        self.assertEqual([x[1:] for x in observed], [("trigger_delivery_confirmed", ["jobName", "jobName"], ["test", "\r"])] * 2)
 
     def test_native_label_targets_exact_destination_with_unicode(self) -> None:
         bridge = ROOT / ".agent/iterm_probe.py"

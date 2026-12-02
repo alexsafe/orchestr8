@@ -358,3 +358,11 @@ The operator ran the live test in `/private/tmp/orchestr8-two-cycle.t40d4X`. Coo
 Nine confirmed role triggers used the same three session IDs throughout. Task 2 changed only receipt.txt relative to its attempt baseline. Final bytes were `hello\nready\n` and `verified\n`. Git HEAD remained at the initial baseline, 9bb74a26ae235b7223fb051a3253c658e91d21f7.
 
 Final status showed task 2 of 2, APPROVED, a Coordinator summary and no pending proposal. The operator's extra rollover command refused because there was no proposal. No fourth attempt or additional send was recorded. The explicit exhausted-budget refusal with a third proposal is covered by the deterministic suite. This proof covers human-gated operation.
+
+## Foreground drive live proof — passed 2026-12-01
+
+The operator ran the reviewed driver in `/private/tmp/orchestr8-drive.sRn00N`. Task 1 received CHANGES_REQUIRED, then APPROVED on its human-approved correction. Task 2 received APPROVED on its first attempt. The driver returned COMPLETED with decision complete on iteration 3. Each role turn used an operator readiness confirmation. Both proposal approvals and rollovers were explicit.
+
+Coordinator checked the saved archives and delivery records read-only. Nine confirmed sends reused the same three sessions. Task 2 added only receipt.txt relative to its attempt baseline. The final file bytes were `hello\nready\n` and `verified\n`, and HEAD remained at baseline `3db66216aab74b7e2214090ef419af77f2400cc6`.
+
+The operator's final rollover-next-task returned a structured refusal because coordinator_proposal.md was absent after completion. Post-refusal inspection confirmed task 2 of 2, iteration 3, the complete decision, and no fourth attempt or additional recorded delivery. This run exercised summary-only completion; the independent budget check with a third proposal has deterministic coverage.
